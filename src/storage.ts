@@ -1,21 +1,78 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { query } from "./db.js";
+import type pg from "pg";
+import { getTurnPool, query as poolQuery } from "./db.js";
 import type { PageNode, PageRow } from "./types.js";
 
-const sessionStorage = new AsyncLocalStorage<string>();
+interface SessionContext {
+  sessionId: string;
+  // Set inside withSessionTransaction: page queries run on this connection.
+  client?: pg.PoolClient;
+}
+
+const sessionStorage = new AsyncLocalStorage<SessionContext>();
+
+// Every connection of the turn pool is held by a running turn.
+export class TooManyTurnsError extends Error {
+  constructor() {
+    super("Too many chats are running right now. Try again in a moment.");
+    this.name = "TooManyTurnsError";
+  }
+}
 
 export function withSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
-  return sessionStorage.run(sessionId, fn);
+  return sessionStorage.run({ sessionId }, fn);
+}
+
+// Like withSession, but every page query inside fn runs in one transaction on
+// one connection, which fn also receives so it can write other tables (e.g.
+// replaceMessages) in the same transaction. Committed when fn resolves, rolled
+// back when it throws, so a refused turn leaves no page changes behind.
+//
+// The connection comes from the turn pool (see getTurnPool), so long-running
+// transactions never starve other queries. When every turn connection is busy
+// for PG_CONNECT_TIMEOUT_MS, it throws TooManyTurnsError.
+export async function withSessionTransaction<T>(
+  sessionId: string,
+  fn: (client: pg.PoolClient) => Promise<T>
+): Promise<T> {
+  let client: pg.PoolClient;
+  try {
+    client = await getTurnPool().connect();
+  } catch (err) {
+    if (/timeout exceeded when trying to connect/i.test((err as Error).message)) {
+      throw new TooManyTurnsError();
+    }
+    throw err;
+  }
+  try {
+    await client.query("BEGIN");
+    const result = await sessionStorage.run({ sessionId, client }, () => fn(client));
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export function currentSessionId(): string {
-  const id = sessionStorage.getStore();
+  const id = sessionStorage.getStore()?.sessionId;
   if (!id) {
     throw new Error(
       "No session in context. Wrap calls in withSession(sessionId, ...) before invoking page operations."
     );
   }
   return id;
+}
+
+function query<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  text: string,
+  params?: unknown[]
+): Promise<pg.QueryResult<T>> {
+  const client = sessionStorage.getStore()?.client;
+  return client ? client.query<T>(text, params) : poolQuery<T>(text, params);
 }
 
 // --- Page CRUD ---
