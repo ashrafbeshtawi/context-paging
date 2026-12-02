@@ -6,7 +6,7 @@ import {
 } from "@/lib/sessions";
 import type { SessionWithMessages } from "@agent/types";
 import { runAgent } from "@agent/agent";
-import { withSession, withSessionTransaction } from "@agent/storage";
+import { withSession, withSessionTransaction, TooManyTurnsError } from "@agent/storage";
 import { resolveModel } from "@agent/providers";
 import { buildContextView } from "@/lib/context-view";
 import { getPageTable } from "@/lib/page-table";
@@ -100,6 +100,8 @@ function streamTurn(body: ChatRequest, session: SessionWithMessages): Response {
       } catch (err) {
         if (err instanceof SessionConflictError) {
           send("error", { message: CONFLICT_MESSAGE, status: 409 });
+        } else if (err instanceof TooManyTurnsError) {
+          send("error", { message: err.message, status: 503 });
         } else {
           send("error", { message: (err as Error).message });
         }

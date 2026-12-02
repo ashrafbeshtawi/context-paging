@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type pg from "pg";
-import { getPool, query as poolQuery } from "./db.js";
+import { getTurnPool, query as poolQuery } from "./db.js";
 import type { PageNode, PageRow } from "./types.js";
 
 interface SessionContext {
@@ -11,6 +11,14 @@ interface SessionContext {
 
 const sessionStorage = new AsyncLocalStorage<SessionContext>();
 
+// Every connection of the turn pool is held by a running turn.
+export class TooManyTurnsError extends Error {
+  constructor() {
+    super("Too many chats are running right now. Try again in a moment.");
+    this.name = "TooManyTurnsError";
+  }
+}
+
 export function withSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
   return sessionStorage.run({ sessionId }, fn);
 }
@@ -19,11 +27,23 @@ export function withSession<T>(sessionId: string, fn: () => Promise<T>): Promise
 // one connection, which fn also receives so it can write other tables (e.g.
 // replaceMessages) in the same transaction. Committed when fn resolves, rolled
 // back when it throws, so a refused turn leaves no page changes behind.
+//
+// The connection comes from the turn pool (see getTurnPool), so long-running
+// transactions never starve other queries. When every turn connection is busy
+// for PG_CONNECT_TIMEOUT_MS, it throws TooManyTurnsError.
 export async function withSessionTransaction<T>(
   sessionId: string,
   fn: (client: pg.PoolClient) => Promise<T>
 ): Promise<T> {
-  const client = await getPool().connect();
+  let client: pg.PoolClient;
+  try {
+    client = await getTurnPool().connect();
+  } catch (err) {
+    if (/timeout exceeded when trying to connect/i.test((err as Error).message)) {
+      throw new TooManyTurnsError();
+    }
+    throw err;
+  }
   try {
     await client.query("BEGIN");
     const result = await sessionStorage.run({ sessionId, client }, () => fn(client));
