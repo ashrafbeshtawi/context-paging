@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, afterAll, describe, expect, it } from "vitest";
 import {
   withSession,
+  withSessionTransaction,
   insertPage,
   getPageByNo,
   getPageById,
@@ -11,6 +12,7 @@ import {
   setParent,
   isDescendantOf,
   currentSessionId,
+  TooManyTurnsError,
 } from "../src/storage.js";
 import { closePool } from "../src/db.js";
 import { resetDb, makeTestSession } from "./helpers/db.js";
@@ -196,5 +198,69 @@ describe("storage (DB-backed)", () => {
     expect(b.session_id).toBe(sid2);
     expect(a.page_no).toBe(1);
     expect(b.page_no).toBe(1);
+  });
+
+  it("withSessionTransaction commits page changes when fn resolves", async () => {
+    await withSessionTransaction(sid, async () => {
+      await insertPage({ title: "A", summary: "", content: "" });
+    });
+    expect((await withSession(sid, () => getPageByNo(1)))?.title).toBe("A");
+  });
+
+  it("withSessionTransaction rolls back every page change when fn throws", async () => {
+    const kept = await withSession(sid, () => insertPage({ title: "kept", summary: "", content: "v1" }));
+
+    await expect(
+      withSessionTransaction(sid, async () => {
+        await insertPage({ title: "B", summary: "", content: "" });
+        await updatePage(kept.id, { content: "v2" });
+        // Reads inside the transaction see its own writes.
+        expect((await getPageByNo(2))?.title).toBe("B");
+        throw new Error("refused");
+      })
+    ).rejects.toThrow("refused");
+
+    await withSession(sid, async () => {
+      expect(await getPageByNo(2)).toBeNull();
+      expect((await getPageByNo(1))?.content).toBe("v1");
+    });
+  });
+
+  it("running turns never take the connections other queries need", async () => {
+    const saved = { turn: process.env.PG_TURN_POOL_MAX, wait: process.env.PG_CONNECT_TIMEOUT_MS };
+    await closePool();
+    process.env.PG_TURN_POOL_MAX = "1";
+    process.env.PG_CONNECT_TIMEOUT_MS = "300";
+    try {
+      let endTurn!: () => void;
+      const turnHolds = new Promise<void>((resolve) => (endTurn = resolve));
+      let turnStarted!: () => void;
+      const started = new Promise<void>((resolve) => (turnStarted = resolve));
+
+      const longTurn = withSessionTransaction(sid, async () => {
+        await insertPage({ title: "long turn", summary: "", content: "" });
+        turnStarted();
+        await turnHolds; // e.g. a slow model call
+      });
+      await started;
+
+      // Short queries still run while the only turn connection is held.
+      expect(await withSession(sid, () => getChildren(null))).toEqual([]);
+
+      // A second turn fails fast instead of waiting forever.
+      await expect(withSessionTransaction(sid, async () => {})).rejects.toBeInstanceOf(
+        TooManyTurnsError
+      );
+
+      endTurn();
+      await longTurn;
+      expect((await withSession(sid, () => getPageByNo(1)))?.title).toBe("long turn");
+    } finally {
+      await closePool();
+      if (saved.turn === undefined) delete process.env.PG_TURN_POOL_MAX;
+      else process.env.PG_TURN_POOL_MAX = saved.turn;
+      if (saved.wait === undefined) delete process.env.PG_CONNECT_TIMEOUT_MS;
+      else process.env.PG_CONNECT_TIMEOUT_MS = saved.wait;
+    }
   });
 });
